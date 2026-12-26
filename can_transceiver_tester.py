@@ -254,12 +254,12 @@ class ChannelTester:
             return False, b""
         return (frame in received), received
 
-    def run_auto(self):
+    def run_auto(self, check_switch=None):
         """
         持续双向轮流测试直到停止
 
         参数:
-            无
+            check_switch: 可选回调，每轮检查是否切换波特率
 
         返回:
             无
@@ -270,6 +270,8 @@ class ChannelTester:
             for direction in DIRECTIONS:
                 if self.is_stopped():
                     break
+                if check_switch is not None:
+                    check_switch()
                 counter += 1
                 frame = build_frame(counter)
                 src, dst = (("A", "B") if direction == "A->B" else ("B", "A"))
@@ -328,6 +330,8 @@ class App:
         self.ui_queue = queue.Queue()
         self.stop_event = threading.Event()
         self.worker = None
+        self.pending_baud = None
+        self.scanning = False
         self.stats = {direction: [0, 0] for direction in DIRECTIONS}
         self.recent = {direction: deque(maxlen=RECENT_WINDOW) for direction in DIRECTIONS}
         self.result_var = tk.StringVar(value="等待测试")
@@ -372,9 +376,10 @@ class App:
             var = ttk.Combobox(row, width=10, state="readonly")
             var.pack(side="left")
             self.port_vars[tag] = var
-        ttk.Label(row, text="波特率：").pack(side="left", padx=(14, 2))
+        ttk.Label(row, text="波特率（测试中可切换）：").pack(side="left", padx=(14, 2))
         self.baud_var = ttk.Combobox(row, width=10, values=BAUD_LIST, state="readonly")
         self.baud_var.set(115200)
+        self.baud_var.bind("<<ComboboxSelected>>", self._on_baud_changed)
         self.baud_var.pack(side="left")
         ttk.Button(row, text="刷新端口", command=self._refresh_ports).pack(side="left", padx=(10, 0))
         self.open_btn = ttk.Button(row, text="打开串口", command=self._on_open_ports)
@@ -525,6 +530,68 @@ class App:
         self.open_btn.configure(text="关闭串口")
         self.status_var.set("已打开 A={}  B={}  baud={}".format(port_a, port_b, self.baud_var.get()))
 
+    def _is_testing(self):
+        """
+        判断当前是否正在运行自动测试
+
+        参数:
+            无
+
+        返回:
+            bool: 测试线程存活且未停止时返回 True
+        """
+        return (self.worker is not None and self.worker.is_alive()
+                and not self.stop_event.is_set())
+
+    def _on_baud_changed(self, event=None):
+        """
+        波特率下拉改变时应用新波特率，测试中不停止而由后台线程安全切换
+
+        参数:
+            event: tkinter 事件对象，可忽略
+
+        返回:
+            无
+        """
+        baud = int(self.baud_var.get())
+        if self.scanning:
+            return
+        if self._is_testing():
+            self.pending_baud = baud
+            self.recent = {direction: deque(maxlen=RECENT_WINDOW) for direction in DIRECTIONS}
+            self._set_result("测试中")
+            self.status_var.set("准备切换到 {} bps …".format(baud))
+            return
+        if "A" in self.hub.ports and "B" in self.hub.ports:
+            try:
+                self.hub.open_pair(self.port_vars["A"].get(),
+                                   self.port_vars["B"].get(), baud)
+            except Exception as exc:
+                messagebox.showerror("切换波特率失败", str(exc))
+                return
+            self.status_var.set("已切换波特率到 {} bps".format(baud))
+
+    def _apply_pending_baud(self):
+        """
+        在测试线程中应用待切换的波特率，避免与串口读写冲突
+
+        参数:
+            无
+
+        返回:
+            无
+        """
+        baud = self.pending_baud
+        if baud is None:
+            return
+        self.pending_baud = None
+        try:
+            self.hub.open_pair(self.port_vars["A"].get(),
+                               self.port_vars["B"].get(), baud)
+            self.ui_queue.put(("baud_changed", baud))
+        except Exception as exc:
+            self.ui_queue.put(("error", "切换波特率失败: " + str(exc)))
+
     def _on_start_test(self):
         """
         启动自动双向收发测试
@@ -539,6 +606,8 @@ class App:
             return
         self.stats = {direction: [0, 0] for direction in DIRECTIONS}
         self.recent = {direction: deque(maxlen=RECENT_WINDOW) for direction in DIRECTIONS}
+        self.pending_baud = None
+        self.scanning = False
         self._set_result("测试中")
         self._set_running(True)
         self.status_var.set("测试中：A ↔ B 自动轮流收发…")
@@ -557,7 +626,7 @@ class App:
         """
         tester = ChannelTester(self.hub, self.ui_queue.put, self.stop_event.is_set)
         try:
-            tester.run_auto()
+            tester.run_auto(self._apply_pending_baud)
         except Exception as exc:
             self.ui_queue.put(("error", str(exc)))
         finally:
@@ -582,6 +651,7 @@ class App:
         self.open_btn.configure(text="打开串口")
         self._set_result("测试中")
         self._set_running(True)
+        self.scanning = True
         self.status_var.set("正在自动查找可用波特率…")
         self.worker = threading.Thread(
             target=self._worker_scan, args=(port_a, port_b), daemon=True)
@@ -725,10 +795,16 @@ class App:
             self.status_var.set("{} bps 打开失败: {}".format(event[1], event[2]))
         elif kind == "scan_row":
             self._on_scan_row(event[1], event[2], event[3])
+        elif kind == "baud_changed":
+            self.stats = {d: [0, 0] for d in DIRECTIONS}
+            self.recent = {d: deque(maxlen=RECENT_WINDOW) for d in DIRECTIONS}
+            self._set_result("测试中")
+            self.status_var.set("已切换到 {} bps，继续测试…".format(event[1]))
         elif kind == "error":
             messagebox.showerror("测试异常", event[1])
         elif kind == "finished":
             self._set_running(False)
+            self.scanning = False
             self.status_var.set("测试已停止")
 
     def _on_result_event(self, payload):
