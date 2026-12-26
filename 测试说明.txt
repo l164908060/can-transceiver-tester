@@ -1,0 +1,4 @@
+https://detail.tmall.com/item.htm?abbucket=14&id=738919978196&mi_id=0000JTTRdp7ZnokDCZxouLNOdHzbk1RCwvgHmxBG3g_hBvU&ns=1&priceTId=2147831217982733441956214e1d20&skuId=5267868398911&spm=a21n57.1.hoverItem.6&utparam=%7B%22aplus_abtest%22%3A%2277312d7bd85ed184659ba94138498e71%22%7D&xxc=taobaoSearch
+
+需要2个USB转TTL小模块，连接如上，USB转TTL给自己做的CAN模块发数据
+自己做的CAN模块收到数据在给TTL到USB，实现完整链路检测

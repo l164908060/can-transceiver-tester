@@ -1,0 +1,9 @@
+CAN收发器通道测试工具.exe
+*.exe
+dist/
+build/
+.venv/
+__pycache__/
+*.pyc
+*.spec
+_old_exe*.bak
